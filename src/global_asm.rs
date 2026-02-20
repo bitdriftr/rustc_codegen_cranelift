@@ -170,6 +170,7 @@ pub(crate) fn compile_global_asm(
     cgu_name: &str,
     global_asm: &str,
     invocation_temp: Option<&str>,
+    asm_target_features: &std::collections::BTreeSet<String>,
 ) -> Result<Option<PathBuf>, String> {
     if global_asm.is_empty() {
         return Ok(None);
@@ -202,9 +203,8 @@ pub(crate) fn compile_global_asm(
             return Err(format!("Failed to assemble `{}`", global_asm));
         }
     } else {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            // Avoid a warning about the jobserver fd not being passed
-            .env_remove("CARGO_MAKEFLAGS")
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.env_remove("CARGO_MAKEFLAGS")
             .arg("--target")
             .arg(&config.target)
             .arg("--crate-type")
@@ -215,7 +215,16 @@ pub(crate) fn compile_global_asm(
             .arg(&global_asm_object_file)
             .arg("-")
             .arg("-Abad_asm_style")
-            .arg("-Zcodegen-backend=llvm")
+            .arg("-Zcodegen-backend=llvm");
+        if !asm_target_features.is_empty() {
+            let features = asm_target_features
+                .iter()
+                .map(|f| format!("+{f}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.arg(format!("-Ctarget-feature={features}"));
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .spawn()
             .expect("Failed to spawn `as`.");

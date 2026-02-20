@@ -127,6 +127,7 @@ struct CodegenCx {
     should_write_ir: bool,
     global_asm: String,
     inline_asm_index: usize,
+    asm_target_features: std::collections::BTreeSet<String>,
     debug_context: Option<DebugContext>,
     cgu_name: Symbol,
 }
@@ -146,6 +147,7 @@ impl CodegenCx {
             should_write_ir: crate::pretty_clif::should_write_ir(tcx),
             global_asm: String::new(),
             inline_asm_index: 0,
+            asm_target_features: std::collections::BTreeSet::new(),
             debug_context,
             cgu_name,
         }

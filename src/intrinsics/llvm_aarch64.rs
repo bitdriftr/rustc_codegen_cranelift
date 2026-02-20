@@ -7,6 +7,103 @@ use crate::inline_asm::{CInlineAsmOperand, codegen_inline_asm_inner};
 use crate::intrinsics::*;
 use crate::prelude::*;
 
+fn neon_vec_arrangement(suffix: &str) -> Option<(&str, &str)> {
+    Some(match suffix {
+        "v8i8" => ("d", "8b"),
+        "v16i8" => ("q", "16b"),
+        "v4i16" => ("d", "4h"),
+        "v8i16" => ("q", "8h"),
+        "v2i32" => ("d", "2s"),
+        "v4i32" => ("q", "4s"),
+        "v2i64" => ("q", "2d"),
+        "v2f32" => ("d", "2s"),
+        "v4f32" => ("q", "4s"),
+        "v2f64" => ("q", "2d"),
+        _ => return None,
+    })
+}
+
+fn emit_neon_binop<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    op: &str,
+    a: CValue<'tcx>,
+    b: CValue<'tcx>,
+    ret: CPlace<'tcx>,
+    reg: &str,
+    arr: &str,
+) {
+    let a_ptr = a.force_stack(fx).0.get_addr(fx);
+    let b_ptr = b.force_stack(fx).0.get_addr(fx);
+    let res_place = CPlace::new_stack_slot(fx, ret.layout());
+    let res_ptr = res_place.to_ptr().get_addr(fx);
+    codegen_inline_asm_inner(
+        fx,
+        &[InlineAsmTemplatePiece::String(
+            format!(
+                "ldr {reg}0, [x0]\nldr {reg}1, [x1]\n{op} v0.{arr}, v0.{arr}, v1.{arr}\nstr {reg}0, [x2]"
+            ).into(),
+        )],
+        &[
+            CInlineAsmOperand::In {
+                reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::AArch64(AArch64InlineAsmReg::x0)),
+                value: a_ptr,
+            },
+            CInlineAsmOperand::In {
+                reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::AArch64(AArch64InlineAsmReg::x1)),
+                value: b_ptr,
+            },
+            CInlineAsmOperand::In {
+                reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::AArch64(AArch64InlineAsmReg::x2)),
+                value: res_ptr,
+            },
+        ],
+        InlineAsmOptions::NOSTACK,
+    );
+    let res = res_place.to_cvalue(fx);
+    ret.write_cvalue_transmute(fx, res);
+}
+
+fn try_neon_binop<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    intrinsic: &str,
+    args: &[Spanned<mir::Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    const NEON_BINOPS: &[(&str, &str)] = &[
+        ("llvm.aarch64.neon.sqdmulh.", "sqdmulh"),
+        ("llvm.aarch64.neon.sqrdmulh.", "sqrdmulh"),
+        ("llvm.aarch64.neon.sabd.", "sabd"),
+        ("llvm.aarch64.neon.uabd.", "uabd"),
+        ("llvm.aarch64.neon.shadd.", "shadd"),
+        ("llvm.aarch64.neon.uhadd.", "uhadd"),
+        ("llvm.aarch64.neon.shsub.", "shsub"),
+        ("llvm.aarch64.neon.uhsub.", "uhsub"),
+        ("llvm.aarch64.neon.sshl.", "sshl"),
+        ("llvm.aarch64.neon.ushl.", "ushl"),
+        ("llvm.aarch64.neon.sqshl.", "sqshl"),
+        ("llvm.aarch64.neon.uqshl.", "uqshl"),
+        ("llvm.aarch64.neon.sqrshl.", "sqrshl"),
+        ("llvm.aarch64.neon.uqrshl.", "uqrshl"),
+        ("llvm.aarch64.neon.pmul.", "pmul"),
+        ("llvm.aarch64.neon.frsqrts.", "frsqrts"),
+        ("llvm.aarch64.neon.fabd.", "fabd"),
+        ("llvm.aarch64.neon.facge.", "facge"),
+        ("llvm.aarch64.neon.facgt.", "facgt"),
+        ("llvm.aarch64.neon.fmaxnm.", "fmaxnm"),
+        ("llvm.aarch64.neon.fminnm.", "fminnm"),
+    ];
+    for &(prefix, op) in NEON_BINOPS {
+        if let Some(suffix) = intrinsic.strip_prefix(prefix) {
+            if let Some((reg, arr)) = neon_vec_arrangement(suffix) {
+                intrinsic_args!(fx, args => (a, b); intrinsic);
+                emit_neon_binop(fx, op, a, b, ret, reg, arr);
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     intrinsic: &str,
@@ -15,6 +112,13 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
     target: Option<BasicBlock>,
 ) {
     // llvm.aarch64.neon.sqshl.v*i*
+
+    if try_neon_binop(fx, intrinsic, args, ret) {
+        let dest = target.expect("all llvm intrinsics used by stdlib should return");
+        let ret_block = fx.get_block(dest);
+        fx.bcx.ins().jump(ret_block, &[]);
+        return;
+    }
 
     match intrinsic {
         "llvm.aarch64.isb" => {
@@ -502,6 +606,57 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
             });
         }
         */
+        _ if intrinsic.starts_with("llvm.aarch64.crc32") => {
+            intrinsic_args!(fx, args => (crc, data); intrinsic);
+
+            let (inst, data_ldr) = match intrinsic {
+                "llvm.aarch64.crc32b" => ("crc32b w0, w0, w1", "ldr w1, [x1]"),
+                "llvm.aarch64.crc32h" => ("crc32h w0, w0, w1", "ldr w1, [x1]"),
+                "llvm.aarch64.crc32w" => ("crc32w w0, w0, w1", "ldr w1, [x1]"),
+                "llvm.aarch64.crc32x" => ("crc32x w0, w0, x1", "ldr x1, [x1]"),
+                "llvm.aarch64.crc32cb" => ("crc32cb w0, w0, w1", "ldr w1, [x1]"),
+                "llvm.aarch64.crc32ch" => ("crc32ch w0, w0, w1", "ldr w1, [x1]"),
+                "llvm.aarch64.crc32cw" => ("crc32cw w0, w0, w1", "ldr w1, [x1]"),
+                "llvm.aarch64.crc32cx" => ("crc32cx w0, w0, x1", "ldr x1, [x1]"),
+                _ => unreachable!(),
+            };
+
+            let crc_ptr = crc.force_stack(fx).0.get_addr(fx);
+            let data_ptr = data.force_stack(fx).0.get_addr(fx);
+            let res_place = CPlace::new_stack_slot(fx, ret.layout());
+            let res_ptr = res_place.to_ptr().get_addr(fx);
+
+            codegen_inline_asm_inner(
+                fx,
+                &[InlineAsmTemplatePiece::String(
+                    format!("ldr w0, [x0]\n{data_ldr}\n{inst}\nstr w0, [x2]").into(),
+                )],
+                &[
+                    CInlineAsmOperand::In {
+                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::AArch64(
+                            AArch64InlineAsmReg::x0,
+                        )),
+                        value: crc_ptr,
+                    },
+                    CInlineAsmOperand::In {
+                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::AArch64(
+                            AArch64InlineAsmReg::x1,
+                        )),
+                        value: data_ptr,
+                    },
+                    CInlineAsmOperand::In {
+                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::AArch64(
+                            AArch64InlineAsmReg::x2,
+                        )),
+                        value: res_ptr,
+                    },
+                ],
+                InlineAsmOptions::NOSTACK,
+            );
+            let res = res_place.to_cvalue(fx);
+            ret.write_cvalue_transmute(fx, res);
+        }
+
         _ => {
             fx.tcx.dcx().warn(format!(
                 "unsupported AArch64 llvm intrinsic {}; replacing with trap",

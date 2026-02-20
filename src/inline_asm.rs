@@ -175,6 +175,12 @@ pub(crate) fn codegen_inline_asm_inner<'tcx>(
     let generated_asm = asm_gen.generate_asm_wrapper(&asm_name);
     fx.cx.global_asm.push_str(&generated_asm);
 
+    if fx.tcx.sess.asm_arch == Some(InlineAsmArch::AArch64) {
+        for feature in &fx.tcx.codegen_fn_attrs(fx.instance.def_id()).target_features {
+            fx.cx.asm_target_features.insert(feature.name.to_string());
+        }
+    }
+
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     for (i, operand) in operands.iter().enumerate() {
@@ -497,15 +503,6 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
             generated_asm.push_str(".att_syntax\n");
         }
 
-        if self.arch == InlineAsmArch::AArch64 {
-            for feature in &self.tcx.codegen_fn_attrs(self.enclosing_def_id).target_features {
-                if feature.name == sym::neon {
-                    continue;
-                }
-                writeln!(generated_asm, ".arch_extension {}", feature.name).unwrap();
-            }
-        }
-
         // The actual inline asm
         for piece in self.template {
             match piece {
@@ -572,15 +569,6 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
             }
         }
         generated_asm.push('\n');
-
-        if self.arch == InlineAsmArch::AArch64 {
-            for feature in &self.tcx.codegen_fn_attrs(self.enclosing_def_id).target_features {
-                if feature.name == sym::neon {
-                    continue;
-                }
-                writeln!(generated_asm, ".arch_extension no{}", feature.name).unwrap();
-            }
-        }
 
         if is_x86 && self.options.contains(InlineAsmOptions::ATT_SYNTAX) {
             generated_asm.push_str(".intel_syntax noprefix\n");

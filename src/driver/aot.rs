@@ -625,6 +625,7 @@ fn module_codegen(
                     &cgu_name,
                     &cx.global_asm,
                     cx.invocation_temp.as_deref(),
+                    &cx.asm_target_features,
                 )
             })?;
 
